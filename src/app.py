@@ -5,11 +5,13 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
 import os
+import sqlite3
 from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -19,8 +21,8 @@ current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
 
-# In-memory activity database
-activities = {
+# Seed data used when the SQLite database is first created.
+SEED_ACTIVITIES = {
     "Chess Club": {
         "description": "Learn strategies and compete in chess tournaments",
         "schedule": "Fridays, 3:30 PM - 5:00 PM",
@@ -77,6 +79,114 @@ activities = {
     }
 }
 
+DB_PATH = current_dir / "activities.sqlite"
+
+
+def _get_connection() -> sqlite3.Connection:
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def _initialize_database() -> None:
+    with _get_connection() as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS activities (
+                name TEXT PRIMARY KEY,
+                description TEXT NOT NULL,
+                schedule TEXT NOT NULL,
+                max_participants INTEGER NOT NULL CHECK (max_participants > 0)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS registrations (
+                activity_name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                PRIMARY KEY (activity_name, email),
+                FOREIGN KEY (activity_name) REFERENCES activities(name) ON DELETE CASCADE
+            )
+            """
+        )
+
+        existing_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM activities"
+        ).fetchone()["count"]
+
+        if existing_count == 0:
+            for name, details in SEED_ACTIVITIES.items():
+                connection.execute(
+                    """
+                    INSERT INTO activities (name, description, schedule, max_participants)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        name,
+                        details["description"],
+                        details["schedule"],
+                        details["max_participants"],
+                    ),
+                )
+                for email in details["participants"]:
+                    connection.execute(
+                        """
+                        INSERT INTO registrations (activity_name, email)
+                        VALUES (?, ?)
+                        """,
+                        (name, email),
+                    )
+
+
+def _load_activities() -> dict:
+    with _get_connection() as connection:
+        activity_rows = connection.execute(
+            """
+            SELECT name, description, schedule, max_participants
+            FROM activities
+            ORDER BY name ASC
+            """
+        ).fetchall()
+
+        participant_rows = connection.execute(
+            """
+            SELECT activity_name, email
+            FROM registrations
+            ORDER BY activity_name ASC, email ASC
+            """
+        ).fetchall()
+
+    participants_by_activity = {}
+    for row in participant_rows:
+        participants_by_activity.setdefault(row["activity_name"], []).append(row["email"])
+
+    activities = {}
+    for row in activity_rows:
+        activities[row["name"]] = {
+            "description": row["description"],
+            "schedule": row["schedule"],
+            "max_participants": row["max_participants"],
+            "participants": participants_by_activity.get(row["name"], []),
+        }
+
+    return activities
+
+
+def _get_activity_by_name(connection: sqlite3.Connection, activity_name: str) -> sqlite3.Row | None:
+    return connection.execute(
+        """
+        SELECT name, max_participants
+        FROM activities
+        WHERE name = ?
+        """,
+        (activity_name,),
+    ).fetchone()
+
+
+_initialize_database()
+
 
 @app.get("/")
 def root():
@@ -85,48 +195,54 @@ def root():
 
 @app.get("/activities")
 def get_activities():
-    return activities
+    return _load_activities()
 
 
 @app.post("/activities/{activity_name}/signup")
 def signup_for_activity(activity_name: str, email: str):
     """Sign up a student for an activity"""
-    # Validate activity exists
-    if activity_name not in activities:
-        raise HTTPException(status_code=404, detail="Activity not found")
+    with _get_connection() as connection:
+        activity = _get_activity_by_name(connection, activity_name)
+        if activity is None:
+            raise HTTPException(status_code=404, detail="Activity not found")
 
-    # Get the specific activity
-    activity = activities[activity_name]
+        try:
+            connection.execute(
+                """
+                INSERT INTO registrations (activity_name, email)
+                VALUES (?, ?)
+                """,
+                (activity_name, email),
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(
+                status_code=400,
+                detail="Student is already signed up"
+            ) from None
 
-    # Validate student is not already signed up
-    if email in activity["participants"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Student is already signed up"
-        )
-
-    # Add student
-    activity["participants"].append(email)
     return {"message": f"Signed up {email} for {activity_name}"}
 
 
 @app.delete("/activities/{activity_name}/unregister")
 def unregister_from_activity(activity_name: str, email: str):
     """Unregister a student from an activity"""
-    # Validate activity exists
-    if activity_name not in activities:
-        raise HTTPException(status_code=404, detail="Activity not found")
+    with _get_connection() as connection:
+        activity = _get_activity_by_name(connection, activity_name)
+        if activity is None:
+            raise HTTPException(status_code=404, detail="Activity not found")
 
-    # Get the specific activity
-    activity = activities[activity_name]
-
-    # Validate student is signed up
-    if email not in activity["participants"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Student is not signed up for this activity"
+        result = connection.execute(
+            """
+            DELETE FROM registrations
+            WHERE activity_name = ? AND email = ?
+            """,
+            (activity_name, email),
         )
 
-    # Remove student
-    activity["participants"].remove(email)
+        if result.rowcount == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Student is not signed up for this activity"
+            )
+
     return {"message": f"Unregistered {email} from {activity_name}"}
